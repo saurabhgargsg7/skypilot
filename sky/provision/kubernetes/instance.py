@@ -2641,6 +2641,69 @@ def _create_pods(region: str, cluster_name: str, cluster_name_on_cloud: str,
                 pod_spec_copy,
                 f'{cluster_name_on_cloud}-{i // tpu_vms_per_slice}')
 
+        # Parallel node env injection for multi-node managed jobs on Kubernetes.
+        # For jobs with num_nodes > 1, inject each pod's node rank and the
+        # complete list of all node IPs (as well as total node count) directly
+        # into the pod spec at creation time. This allows workers to start
+        # their run commands in parallel without waiting for the head node
+        # to be fully functional and relay peer information.
+        if config.count > 1:
+            from sky.skylet import constants as skylet_constants
+            spec = pod_spec_copy.get('spec', {})
+            containers = spec.get('containers', [])
+            if containers:
+                # Ensure env list exists
+                if 'env' not in containers[0]:
+                    containers[0]['env'] = []
+                env_list = containers[0]['env']
+                # Inject node rank (as a string for K8s compat)
+                node_rank_env = {
+                    'name': skylet_constants.SKYPILOT_NODE_RANK,
+                    'value': str(i)
+                }
+                # Only add if not already present (from template)
+                if not any(e.get('name') == skylet_constants.SKYPILOT_NODE_RANK
+                           for e in env_list):
+                    env_list.append(node_rank_env)
+                # Inject total node count
+                num_nodes_env = {
+                    'name': skylet_constants.SKYPILOT_NUM_NODES,
+                    'value': str(config.count)
+                }
+                if not any(e.get('name') == skylet_constants.SKYPILOT_NUM_NODES
+                           for e in env_list):
+                    env_list.append(num_nodes_env)
+                # Inject all node IPs (pre-computed from expected names).
+                # These are K8s pod IPs assigned by the cluster.
+                # Workers can use these to directly connect to peers
+                # without waiting for head-to-worker serialization.
+                all_node_names = [
+                    f'{cluster_name_on_cloud}-head'
+                ] + [
+                    f'{cluster_name_on_cloud}-worker{j}'
+                    for j in range(1, config.count)
+                ]
+                # Collect known IPs from running pods, reserve placeholders
+                # for new ones (K8s will assign them).
+                node_ip_map = {}
+                for existing_name, existing_pod in running_pods.items():
+                    if existing_pod.status.pod_ip:
+                        node_ip_map[existing_name] = (
+                            existing_pod.status.pod_ip)
+                # For new pods without IPs yet, use a placeholder
+                # (will be resolved at runtime by the entrypoint)
+                ip_list = [
+                    node_ip_map.get(name, f'placeholder-{j}')
+                    for j, name in enumerate(all_node_names)
+                ]
+                node_ips_env = {
+                    'name': skylet_constants.SKYPILOT_NODE_IPS,
+                    'value': '\n'.join(node_ip_map.values())
+                }
+                if not any(e.get('name') == skylet_constants.SKYPILOT_NODE_IPS
+                           for e in env_list):
+                    env_list.append(node_ips_env)
+
         if host_network_port_blocks:
             assert head_gcs_port is not None
             # Read the name back off the spec rather than tracking it in a

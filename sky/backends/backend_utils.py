@@ -1967,6 +1967,95 @@ def get_docker_user(ip: str, cluster_config_file: str) -> str:
 
 
 @timeline.event
+def _wait_for_k8s_cluster_ready(
+    cluster_name: str,
+    namespace: str,
+    context: Optional[str],
+    num_nodes: int,
+    log_path: str,
+) -> Tuple[bool, Optional[str]]:
+    """Kubernetes-native parallel cluster ready check for multi-node jobs.
+
+    Instead of SSH-ing into the head node and running `ray status` (which
+    serially waits for Ray cluster formation through the head), this function
+    uses the Kubernetes API directly to check all pod statuses in parallel.
+
+    This is significantly faster for multi-node managed jobs on Kubernetes
+    because:
+    1. It doesn't require SSH into the head node
+    2. It checks all pods simultaneously, not sequentially through head
+    3. It can return as soon as all pods are Running, without waiting
+       for Ray cluster formation
+
+    Returns:
+        whether the entire cluster is ready (all pods Running), and
+        docker username if launched with docker (None for K8s).
+    """
+    try:
+        # Get all pods for this cluster in one API call (parallel check)
+        pods = kubernetes_utils.filter_pods(
+            namespace=namespace,
+            context=context,
+            tag_filter=provision_lib.kubernetes.ray_tag_filter(cluster_name),
+            phases=['Pending', 'Running', 'Failed', 'Error'],
+        )
+
+        if not pods:
+            logger.debug(f'No pods found for cluster {cluster_name}')
+            return False, None
+
+        # Count pods by phase - all must be Running
+        running_count = sum(
+            1 for pod in pods.values()
+            if pod.status.phase == 'Running'
+        )
+        failed_count = sum(
+            1 for pod in pods.values()
+            if pod.status.phase in ('Failed', 'Error')
+        )
+        pending_count = sum(
+            1 for pod in pods.values()
+            if pod.status.phase == 'Pending'
+        )
+
+        with rich_utils.safe_status(
+                ux_utils.spinner_message(
+                    f'{running_count} out of {num_nodes} nodes ready',
+                    log_path=log_path)) as worker_status:
+
+            worker_status.update(
+                ux_utils.spinner_message(
+                    f'{running_count} out of {num_nodes} nodes ready'
+                    if running_count < num_nodes
+                    else f'All {num_nodes} nodes ready',
+                    log_path=log_path))
+
+            if running_count == num_nodes:
+                return True, None
+
+            if failed_count > 0:
+                # Report failed pods
+                failed_names = [
+                    name for name, pod in pods.items()
+                    if pod.status.phase in ('Failed', 'Error')
+                ]
+                logger.error(
+                    f'Failed pods: {failed_names}. '
+                    f'Use "kubectl describe pod <name> -n {namespace}" '
+                    'for details.')
+                return False, None
+
+        # Still waiting - poll again
+        time.sleep(managed_job_utils.JOB_STATUS_CHECK_GAP_SECONDS)
+        return _wait_for_k8s_cluster_ready(
+            cluster_name, namespace, context, num_nodes, log_path)
+
+    except Exception as e:  # pylint: disable=broad-except
+        logger.warning(f'K8s cluster ready check failed: {e}')
+        # Fall through to SSH-based method
+        return False, None
+
+
 def wait_until_ray_cluster_ready(
     cluster_config_file: str,
     num_nodes: int,
@@ -1975,6 +2064,10 @@ def wait_until_ray_cluster_ready(
     nodes_launching_progress_timeout: Optional[int] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Wait until the ray cluster is set up on VMs or in containers.
+
+    For Kubernetes multi-node managed jobs, uses a K8s-native parallel check
+    that doesn't require SSH through the head node. For other clouds, uses
+    the existing SSH-based Ray status polling.
 
     Returns:  whether the entire ray cluster is ready, and docker username
     if launched with docker.
@@ -1990,6 +2083,34 @@ def wait_until_ray_cluster_ready(
         return False, None  # failed
 
     config = global_user_state.get_cluster_yaml_dict(cluster_config_file)
+    provider = config.get('provider', {})
+
+    # Kubernetes multi-node managed job optimization: use K8s-native check
+    # that doesn't require SSH through the head node.
+    cloud_name = provider.get('type', '')
+    if (cloud_name == 'kubernetes' and
+            num_nodes > 1 and
+            'ray' not in config):  # Not using Ray, so no head needed
+        # Try K8s-native parallel check
+        try:
+            k8s_namespace = kubernetes_utils.get_namespace_from_config(provider)
+            k8s_context = kubernetes_utils.get_control_context_from_config(
+                provider)
+            cluster_name_on_cloud = config.get('cluster_name_on_cloud',
+                                               cluster_config_file)
+            k8s_ready, docker_user = _wait_for_k8s_cluster_ready(
+                cluster_name_on_cloud, k8s_namespace, k8s_context,
+                num_nodes, log_path)
+            if k8s_ready:
+                return True, docker_user
+            else:
+                # K8s check failed (no pods found yet, API unreachable),
+                # fall through to SSH-based method
+                logger.debug(
+                    'K8s-native cluster ready check fell through to '
+                    'SSH-based check.')
+        except Exception as e:  # pylint: disable=broad-except
+            logger.debug(f'K8s-native check unavailable: {e}')
 
     docker_user = None
     if 'docker' in config:

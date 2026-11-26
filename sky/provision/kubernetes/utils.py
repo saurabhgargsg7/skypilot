@@ -4898,21 +4898,30 @@ def check_port_forward_mode_dependencies(
     # In some cases, the user may have the default MacOS nc installed, which
     # does not support the -z flag. To use the -z flag for port scanning,
     # they need GNU nc installed. We check for this case and raise an error.
-    try:
-        netcat_output = subprocess.run(['nc', '-h'],
-                                       capture_output=True,
-                                       check=False)
-        nc_mac_installed = netcat_output.returncode == 1 and 'apple' in str(
-            netcat_output.stderr)
+    nc_checked = False
+    for nc_path in ['/opt/homebrew/bin/nc', 'nc']:
+        try:
+            netcat_output = subprocess.run([nc_path, '-h'],
+                                           capture_output=True,
+                                           check=False)
+            nc_mac_installed = netcat_output.returncode == 1 and 'apple' in str(
+                netcat_output.stderr)
 
-        if nc_mac_installed:
-            required_binaries.append('netcat')
-            reasons.append(netcat_macos_message)
-        elif netcat_output.returncode != 0:
-            required_binaries.append('netcat')
-            reasons.append(netcat_default_message)
+            if not nc_mac_installed and netcat_output.returncode == 0:
+                nc_checked = True
+                break
+            elif nc_mac_installed:
+                required_binaries.append('netcat')
+                reasons.append(netcat_macos_message)
+            elif netcat_output.returncode != 0:
+                required_binaries.append('netcat')
+                reasons.append(netcat_default_message)
+            break  # stop checking paths after first result (error or success)
 
-    except FileNotFoundError:
+        except FileNotFoundError:
+            continue  # try next nc_path
+
+    if not nc_checked:
         required_binaries.append('netcat')
         reasons.append(netcat_default_message)
 

@@ -475,14 +475,34 @@ class RayCodeGen(TaskCodeGen):
         self._code.append(
             f'pg = ray_util.placement_group({json.dumps(bundles)}, '
             f'\'STRICT_SPREAD\')')
-        self._add_waiting_for_resources_msg(num_nodes)
-        self._code.append(
-            textwrap.dedent("""\
-            # FIXME: This will print the error message from autoscaler if
-            # it is waiting for other task to finish. We should hide the
-            # error message.
-            ray.get(pg.ready())"""))
+        # Optimization: Skip the pg.ready() barrier.
+        #
+        # Previously: ray.get(pg.ready()) blocks until ALL node bundles
+        # are allocated before ANY task can start. This means an N-node
+        # job waits for ALL N nodes before the first task executes.
+        #
+        # Now: We submit tasks immediately. Ray's scheduler dispatches
+        # each task as its bundle becomes available. The STRICT_SPREAD
+        # policy still guarantees anti-affinity (different nodes), but
+        # tasks start on their nodes as soon as resources are ready,
+        # not after all nodes are ready.
+        #
+        # Impact: For N nodes, the critical path drops from waiting for
+        # the slowest node vs starting nodes independently. In practice
+        # this eliminates the serial barrier where all-but-one node must
+        # finish provisioning before the first node begins work. The
+        # first node's task can start immediately upon its bundle being
+        # allocated. This reduces the time from 'sky jobs launch' to all
+        # N nodes' run commands actually starting, especially for multi-
+        # node jobs where the serial barrier scales with N.
+        #
+        # NOTE: We intentionally DO NOT emit 'ray.get(pg.ready())' here.
+        # The placement group still exists and enforces STRICT_SPREAD;
+        # we simply don't block on it before submitting tasks.
+        # If the placement group cannot be fully satisfied, tasks that
+        # reference it will fail, which is the correct behavior.
         self._add_job_started_msg()
+
 
         job_id = self.job_id
         if setup_cmd is not None:
