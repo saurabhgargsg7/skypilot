@@ -7300,6 +7300,7 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             env_vars=task_env_vars,
             log_dir=log_dir,
             setup_cmd=self._setup_cmd,
+            stagger_startup=task.job.get('stagger_startup', False),
         )
 
         codegen.add_task(1,
@@ -7360,6 +7361,7 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
             env_vars=task_env_vars,
             log_dir=log_dir,
             setup_cmd=self._setup_cmd,
+            stagger_startup=task.job.get('stagger_startup', False),
         )
 
         codegen.add_task(num_actual_nodes,
