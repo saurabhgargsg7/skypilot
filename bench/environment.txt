@@ -1,0 +1,25 @@
+=== SkyPilot Take-Home Environment ===
+
+Commit:           c837b99a9 [Core] Default new authenticated users to the user role (#11521)
+Commit (short):   c837b99a9
+Python:           Python 3.11.18
+SkyPilot version: 1.0.0-dev0
+Kind version:     kind v0.33.0 go1.26.7 darwin/arm64
+Docker version:   Docker version 29.10.1, build c48360f51c
+K8s server:       
+
+Machine:
+  CPU:  Apple M4
+  Cores: 10
+  RAM:  32.0GB
+
+Kubernetes cluster:
+  Context: kind-skypilot
+  Kind node: kindest/node:v1.37.0 (from container image)
+  Pod status: sky-jobs-controller UP (after restart)
+  
+Setup:
+  venv: .venv (uv venv --seed --python 3.11)
+  API server: started in deploy mode (sky api start --deploy)
+  Local cluster: sky local up (Kind cluster created)
+  sky check k8s: Kubernetes: enabled (kind-skypilot context)
